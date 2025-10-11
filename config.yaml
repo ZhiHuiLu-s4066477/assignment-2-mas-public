@@ -1,13 +1,166 @@
 # config.yaml
 seed: 42
+mode: full  # mini | full
 
 data:
-  documents_path: ./data/mini_documents.jsonl
-  questions_path: ./data/dev/mini_dev.json
+  mini:
+    documents_path: ./data/mini_documents.jsonl
+    questions_path: ./data/dev/mini_dev.json
+    embeddings_npz: null
+  full:
+    documents_path: ./data/documents.jsonl
+    questions_path: ./data/dev/dev.json
+    embeddings_npz: ./data/id_to_embedding.npz
 
 index:
-  output_dir: ./artifacts/index  # placeholder; created by index.build
+  sparse:
+    engine: whoosh
+    dir_mini: ./artifacts/index/whoosh_mini
+    dir_full: ./artifacts/index/whoosh_full
+    # FINAL build: include full coverage (matches dense embeddings)
+    fields: [title, description, post_content, content]
+    preprocess:
+      lowercase: true
+      fold_accents: true
+      stopwords: true
+      stem: true
+    phrase: true             
+    writer:
+      limitmb: 1024            
+      multisegment: true        
+      procs: 0                  
+    bm25:
+      k1: 1.2
+      b: 0.75
+  dense:
+    enabled: true
+    engine: faiss               # falls back to NumPy if FAISS not installed
+    dir_mini: ./artifacts/index/faiss_mini
+    dir_full: ./artifacts/index/faiss_full
+    metric: ip                  # cosine via normalized inner product
+    normalize: true
+
+retrieve:
+  bm25_topk: 300
+  dense_topk: 400
+  bm25_keep_top_pct: 35
+  precise_min: 200
+  prf_topm: 50           # top-M docs to build the PRF vector
+  dense_sim_min: 0.15    # drop very low-sim dense hits (cosine-ish)
+
+  query:
+    expand_with_options: true
+
+  fusion:
+    method: rrf
+    rrf_k: 30            # smaller → emphasizes early ranks more
+    weight_bm25: 0.5     # (not used by RRF; ok to keep)
+    weight_dense: 0.5    # (not used by RRF; ok to keep)
+
+  dedup: true
+  tie_break: "doc_id"
+  supports:
+    target_k: 100
+    pad_from: "bm25"
+
+
+predict:
+  method: "blend_zs_keyword"         # keep for now; we’ll add a new method in Step 3
+  top_docs_for_vote: 12
+  temperature: 1.0
+  smoothing_alpha: 0.0
+  lexicons:
+    likert_5_commonness:
+      "A great deal":
+        - "\\b(a\\s+great\\s+deal|vast\\s+majority|very\\s+high|overwhelming)\\b"
+        - "\\b(clear(?:ly)?\\s+support(?:s|ed)?|clear(?:ly)?\\s+evidence)\\b"
+      "A fair amount":
+        - "\\b(fair\\s+amount|considerable|substantial|significant)\\b"
+      "Some":
+        - "\\b(some|to\\s+some\\s+extent|mixed(?:\\s+evidence)?|about\\s+half|roughly\\s+half|around\\s+half)\\b"
+        - "\\b(evidence\\s+is\\s+mixed|results?\\s+are\\s+mixed)\\b"
+      "Not too much":
+        - "\\b(not\\s+too\\s+much|not\\s+much|limited|scarce|sparse|few|rare(?:ly)?)\\b"
+        - "\\b(little\\s+evidence|weak\\s+evidence|insufficient\\s+evidence)\\b"
+      "Nothing at all":
+        - "\\b(nothing\\s+at\\s+all|none|no\\s+(?:support|overlap|association|effect))\\b"
+        - "\\b(almost\\s+none|virtually\\s+none|negligible|zero|absence\\s+of\\s+evidence)\\b"
+
+    effect_3:
+      "Making things better":
+        - "\\b(benefit(?:s|ed)?|improv(?:e|es|ed|ement)|help(?:s|ed)?|positive\\s+impact)\\b"
+      "Making things worse":
+        - "\\b(harm(?:s|ed)?|worsen(?:ed|s|ing)?|negative\\s+impact|detrimental)\\b"
+      "Not having much effect":
+        - "\\b(little\\s+to\\s+no\\s+effect|not\\s+much\\s+effect|minimal\\s+impact|no\\s+significant\\s+change)\\b"
+
+    yes_no:
+      "Yes":
+        - "\\b(yes|there\\s+is|have|has|do|does)\\b"
+      "No":
+        - "\\b(no|there\\s+is\\s+no|do\\s+not|does\\s+not|have\\s+not|never)\\b"
+
+    priority_3:
+      "Top priority":
+        - "\\b(top\\s+priority|highest\\s+priority|urgent|critical)\\b"
+      "Some priority":
+        - "\\b(some\\s+priority|should\\s+be\\s+prioritized|important\\s+but\\s+not\\s+top)\\b"
+      "No priority":
+        - "\\b(no\\s+priority|should\\s+not\\s+be\\s+prioritized|low\\s+priority|not\\s+important)\\b"
+
+    concern_4:
+      "Very concerned":
+        - "\\b(very\\s+concerned|extremely\\s+concerned|highly\\s+concerned)\\b"
+      "Somewhat concerned":
+        - "\\b(somewhat\\s+concerned|moderately\\s+concerned)\\b"
+      "Not very concerned":
+        - "\\b(not\\s+very\\s+concerned|slightly\\s+concerned)\\b"
+      "Not at all concerned":
+        - "\\b(not\\s+at\\s+all\\s+concerned|no\\s+concern)\\b"
+
+    videogame_benefits_5:
+      "Bring people joy":
+        - "\\b(joy|enjoyment|fun|pleasure|entertainment)\\b"
+      "Provide mental stimulation":
+        - "\\b(mental\\s+stimulation|stimulating|challenge|engag\\w*)\\b"
+      "Provide stress relief":
+        - "\\b(stress\\s+relief|relax|unwind|reduce\\s+stress)\\b"
+      "Help improve cognitive skills":
+        - "\\b(cognitive\\s+skills|memory|attention|problem\\-?solving|learning)\\b"
+      "Create a feeling of community":
+        - "\\b(community|social\\s+connection|belonging|together)\\b"
+
+    immigrants_customs_2:
+      "Immigrants in our country today should adopt American customs and way of life":
+        - "\\b(adopt|american\\s+customs|way\\s+of\\s+life|assimilate)\\b"
+      "Immigrants in our country today should be able to hold on to the customs and way of life of their home country":
+        - "\\b(hold\\s+on\\s+to\\s+the\\s+customs|home\\s+country|preserve\\s+culture|keep\\s+traditions)\\b"
+
+    pizza_cut_3:
+      "Cut into rectangles":
+        - "\\b(rectangle\\w*|rectangular)\\b"
+      "Cut into triangles":
+        - "\\b(triangle\\w*|triangular)\\b"
+      "Whole and uncut":
+        - "\\b(whole|uncut|un\\-?sliced|entire)\\b"
+
+    spirituality_3:
+      "Had a sudden feeling of connection with something from beyond this world":
+        - "\\b(connection\\s+with\\s+something\\s+from\\s+beyond|transcendent\\s+connection)\\b"
+      "Had a strong feeling that someone who has passed away was communicating with you from beyond this world":
+        - "\\b(communicat\\w+\\s+from\\s+beyond|feeling\\s+someone\\s+who\\s+has\\s+passed\\s+away)\\b"
+      "Believe that spirits or unseen spiritual forces exist and have personally encountered one":
+        - "\\b(spirits?|spiritual\\s+forces|encountered\\s+one)\\b"
+
+
 
 run:
-  output_csv: ./artifacts/submission_js.csv  # write your CSV (question,distribution,supports)
-  supports_k: 100                             # MUST be 100 on full competition
+  output_csv: ./artifacts/submission_js.csv
+  validate_ids: true
+  ascii_only: true
+
+logging:
+  level: INFO
+  dir: ./artifacts/logs
+
+

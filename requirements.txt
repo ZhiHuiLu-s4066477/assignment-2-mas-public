@@ -10,9 +10,9 @@ scikit-learn
 scipy
 Whoosh
 together
+transformers     
 
 # Optional (uncomment if you use them; stay within course constraints)
 # faiss-cpu           # vector search
 # nltk                # tokenization / stopwords
-# transformers        # use small models (<0.8B), CPU-only
 # torch               # CPU-only; do not enable CUDA
