@@ -1,4 +1,3 @@
-# config.yaml
 seed: 42
 mode: full  # mini | full
 
@@ -11,111 +10,149 @@ data:
     documents_path: ./data/documents.jsonl
     questions_path: ./data/dev/dev.json
     embeddings_npz: ./data/id_to_embedding.npz
+  probes:
+    ranker_path: ./data/probes/ranker_15.jsonl
+    classifier_path: ./data/probes/classifier_15.jsonl
+
+# used by probes generation
+probes_gen:
+  n: 15
+  seed: 42
+  dev_questions_path: ./data/dev/dev.json          
+  dev_groundtruth_path: ./data/dev/dev_groundtruth.json      
+  out_ranker: ./data/probes/ranker_15.jsonl
+  out_classifier: ./data/probes/classifier_15.jsonl
 
 index:
   sparse:
     engine: whoosh
     dir_mini: ./artifacts/index/whoosh_mini
     dir_full: ./artifacts/index/whoosh_full
-    # FINAL build: include full coverage (matches dense embeddings)
     fields: [title, description, post_content, content]
     preprocess:
       lowercase: true
       fold_accents: true
       stopwords: true
       stem: true
-    phrase: true             
-    writer:
-      limitmb: 1024            
-      multisegment: true        
-      procs: 0                  
-    bm25:
-      k1: 1.2
-      b: 0.75
+    phrase: true
+    bm25: { k1: 1.2, b: 0.75 }
+    field_B:  { title: 0.20, description: 0.60, post_content: 0.60, content: 0.75, body: 0.80 }
   dense:
     enabled: true
-    engine: faiss               # falls back to NumPy if FAISS not installed
+    normalize: true
+    engine: faiss
     dir_mini: ./artifacts/index/faiss_mini
     dir_full: ./artifacts/index/faiss_full
-    metric: ip                  # cosine via normalized inner product
-    normalize: true
 
 retrieve:
-  bm25_topk: 300
+  bm25_topk: 200
+  bm25_keep_top_pct: 100
+  precise_min: 120
+  prf_topm: 50
   dense_topk: 400
-  bm25_keep_top_pct: 35
-  precise_min: 200
-  prf_topm: 50           # top-M docs to build the PRF vector
-  dense_sim_min: 0.15    # drop very low-sim dense hits (cosine-ish)
-
+  dense_sim_min: 0.15
   query:
-    expand_with_options: true
-
-  fusion:
-    method: rrf
-    rrf_k: 30            # smaller → emphasizes early ranks more
-    weight_bm25: 0.5     # (not used by RRF; ok to keep)
-    weight_dense: 0.5    # (not used by RRF; ok to keep)
-
+    expand_with_options: false
+  fusion: { method: rrf, rrf_k: 30 }
   dedup: true
   tie_break: "doc_id"
-  supports:
-    target_k: 100
-    pad_from: "bm25"
-
+  supports: { target_k: 100, pad_from: "bm25" }
+  rerank:
+    enabled: true      
+    provider: "together"
+    model: "mixedbread-ai/Mxbai-Rerank-Large-V2"
+    top_n: 120
 
 predict:
-  method: "blend_zs_keyword"         # keep for now; we’ll add a new method in Step 3
-  top_docs_for_vote: 12
-  temperature: 1.0
-  smoothing_alpha: 0.0
+  method: "together_zero_shot"   # "keyword_vote" | "uniform" | "hf_zero_shot" | "together_zero_shot" | "blend_zs_keyword"
+  zero_shot_provider: "together"   # "hf" or "together"
+  together:
+    model: "mistralai/Mistral-7B-Instruct-v0.1"
+    hf_model: "facebook/bart-large-mnli"
+  top_docs_for_vote: 20
+  temperature: 0.85
+  smoothing_alpha: 0.10
+  blend_beta: 0.7  
   lexicons:
     likert_5_commonness:
       "A great deal":
         - "\\b(a\\s+great\\s+deal|vast\\s+majority|very\\s+high|overwhelming)\\b"
-        - "\\b(clear(?:ly)?\\s+support(?:s|ed)?|clear(?:ly)?\\s+evidence)\\b"
+        - "\\b(clear(?:ly)?\\s+(?:support(?:s|ed)?|evidence))\\b"
+        - "\\b(very\\s+(?:similar|aligned)|overwhelming(?:ly)?)\\b"
+        - "\\b(overwhelming|vast\\s+majority|very\\s+high|strong\\s+evidence)\\b"
+        - "\\b(large\\s+share|most|widespread|prevalent)\\b"
+
       "A fair amount":
         - "\\b(fair\\s+amount|considerable|substantial|significant)\\b"
+        - "\\b(fairly\\s+(?:similar|aligned)|considerable\\s+overlap)\\b"
+        - "\\b(considerable|substantial|significant|a\\s+lot)\\b"
+
       "Some":
         - "\\b(some|to\\s+some\\s+extent|mixed(?:\\s+evidence)?|about\\s+half|roughly\\s+half|around\\s+half)\\b"
         - "\\b(evidence\\s+is\\s+mixed|results?\\s+are\\s+mixed)\\b"
+        - "\\b(some\\s+overlap|partly\\s+aligned|to\\s+some\\s+degree)\\b"
+        - "\\b(some|mixed\\s+evidence|about\\s+half|roughly\\s+half|partial)\\b"
       "Not too much":
         - "\\b(not\\s+too\\s+much|not\\s+much|limited|scarce|sparse|few|rare(?:ly)?)\\b"
         - "\\b(little\\s+evidence|weak\\s+evidence|insufficient\\s+evidence)\\b"
+        - "\\b(limited\\s+overlap|not\\s+that\\s+much\\s+in\\s+common)\\b"
+        - "\\b(limited|scarce|few|rare|little\\s+evidence|weak\\s+evidence)\\b"
+
       "Nothing at all":
         - "\\b(nothing\\s+at\\s+all|none|no\\s+(?:support|overlap|association|effect))\\b"
         - "\\b(almost\\s+none|virtually\\s+none|negligible|zero|absence\\s+of\\s+evidence)\\b"
+        - "\\b(no\\s+overlap|nothing\\s+in\\s+common)\\b"
+        - "\\b(none|no\\s+evidence|no\\s+effect|absence|zero|negligible)\\b"
+
 
     effect_3:
       "Making things better":
         - "\\b(benefit(?:s|ed)?|improv(?:e|es|ed|ement)|help(?:s|ed)?|positive\\s+impact)\\b"
+        - "\\b(reduce(?:s|d)?|lower(?:s|ed)?|improv(?:es|ed|ement))\\b"
       "Making things worse":
         - "\\b(harm(?:s|ed)?|worsen(?:ed|s|ing)?|negative\\s+impact|detrimental)\\b"
+        - "\\b(increase(?:s|d)?|higher\\s+rates|exacerbat(?:e|es|ed))\\b"
       "Not having much effect":
-        - "\\b(little\\s+to\\s+no\\s+effect|not\\s+much\\s+effect|minimal\\s+impact|no\\s+significant\\s+change)\\b"
-
+        - "\\b(little\\s+to\\s+no\\s+effect|no\\s+effect|not\\s+much\\s+effect|minimal\\s+impact|no\\s+significant\\s+change)\\b"
+        - "\\b(no\\s+(?:clear|significant)\\s+effect|little\\s+impact)\\b"
     yes_no:
       "Yes":
-        - "\\b(yes|there\\s+is|have|has|do|does)\\b"
+        - "\\b(yes|yeah|yep|affirmative|agree|supports?)\\b"
+        - "\\b(clear(?:ly)?\\s+(?:support(?:s|ed)?|evidence))\\b"
+        - "\\b(there\\s+is|there\\s+are|evidence\\s+shows)\\b"
       "No":
-        - "\\b(no|there\\s+is\\s+no|do\\s+not|does\\s+not|have\\s+not|never)\\b"
+        - "\\b(no|nope|never|disagree)\\b"
+        - "\\b(no\\s+evidence|does\\s+not\\s+support|there\\s+is\\s+no)\\b"
+       
 
     priority_3:
       "Top priority":
         - "\\b(top\\s+priority|highest\\s+priority|urgent|critical)\\b"
+        - "\\b(urgent|highest\\s+priority|must\\s+address)\\b"
+        - "\\b(top\\s+priority|urgent|critical|highest\\s+priority|immediate\\s+action)\\b"
       "Some priority":
         - "\\b(some\\s+priority|should\\s+be\\s+prioritized|important\\s+but\\s+not\\s+top)\\b"
+        - "\\b(important\\s+but\\s+not\\s+top|should\\s+be\\s+prioritized|worth\\s+attention)\\b"
+        - "\\b(should\\s+be\\s+prioritized|important\\s+but)\\b"
       "No priority":
         - "\\b(no\\s+priority|should\\s+not\\s+be\\s+prioritized|low\\s+priority|not\\s+important)\\b"
+        - "\\b(low\\s+priority|not\\s+important\\s+right\\s+now)\\b"
+        - "\\b(low\\s+priority|not\\s+important|should\\s+not\\s+be\\s+prioritized)\\b"
+
 
     concern_4:
       "Very concerned":
         - "\\b(very\\s+concerned|extremely\\s+concerned|highly\\s+concerned)\\b"
+        - "\\b(very|extremely|highly)\\s+concerned\\b"
+        - "\\b(deeply\\s+worried|grave\\s+concern)\\b"
       "Somewhat concerned":
         - "\\b(somewhat\\s+concerned|moderately\\s+concerned)\\b"
+        - "\\b(somewhat|moderately)\\s+concerned\\b"
       "Not very concerned":
         - "\\b(not\\s+very\\s+concerned|slightly\\s+concerned)\\b"
+        - "\\b(not\\s+very|slightly)\\s+concerned\\b"
       "Not at all concerned":
+        - "\\b(not\\s+at\\s+all\\s+concerned|no\\s+concern)\\b"
         - "\\b(not\\s+at\\s+all\\s+concerned|no\\s+concern)\\b"
 
     videogame_benefits_5:
@@ -153,14 +190,15 @@ predict:
         - "\\b(spirits?|spiritual\\s+forces|encountered\\s+one)\\b"
 
 
-
 run:
-  output_csv: ./artifacts/submission_js.csv
-  validate_ids: true
-  ascii_only: true
+  intrinsic:
+    eval_reranker: true
+    candidate_k: 100
+    #out_dir: ./reports/intrinsic/bm25_dense_togetherzs 
+    use_probe_supports: false
+    bm25_support_k: 50
+  extrinsic:
+    output_csv: ./reports/extrinsic/bm25_dense_rerank_zs_tuned_1610/submission.csv
+    ascii_only: true
 
-logging:
-  level: INFO
-  dir: ./artifacts/logs
-
-
+logging: { level: INFO, dir: ./artifacts/logs }
