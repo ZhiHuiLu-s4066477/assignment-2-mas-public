@@ -1,2 +1,0 @@
-Ranker: MRR@50=0.379  Recall@10=0.467  Recall@50=0.600  Hit@200=0.800  Pearson=0.677  (n=15)
-Classifier: Acc=0.533  (n=15)

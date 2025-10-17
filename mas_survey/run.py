@@ -4,7 +4,7 @@ import numpy as np
 import re
 from whoosh import index, scoring
 from whoosh.qparser import MultifieldParser, OrGroup
-from whoosh.query import Every
+from whoosh.query import Every, Or, Term
 try:
     import faiss
 except Exception:
@@ -179,7 +179,7 @@ def _clean_text(x: str) -> str:
     # collapse whitespace
     return re.sub(r"\s+", " ", s).strip()
 
-def _fetch_snippets_batch(documents_path, ids, max_chars=400):
+def _fetch_snippets_batch(documents_path, ids, max_chars=700):
     wanted = set(map(str, ids))
     found = {}
     for obj in _iter_jsonl(documents_path):
@@ -432,7 +432,210 @@ def dedup_preserve_order(ids):
         seen.add(sd); out.append(sd)
     return out
 
+# --- Reranker (public helper) -------------------------------------------------
+def apply_reranker(qtext, candidate_ids, cfg, docs_path, max_chars=700):
+    """
+    Reorder `candidate_ids` using the configured reranker.
+    - Returns a list of doc IDs in descending relevance.
+    - Falls back to the original order if the API is disabled/unavailable.
+
+    Requires:
+      cfg["retrieve"]["rerank"] = {
+        "enabled": true,
+        "provider": "together",
+        "model": "mixedbread-ai/Mxbai-Rerank-Large-V2",
+        "top_n": 120
+      }
+      and TOGETHER_API_KEY in env for provider="together".
+    """
+    rer = ((cfg.get("retrieve", {}) or {}).get("rerank", {}) or {})
+    if not rer.get("enabled", False) or not candidate_ids:
+        return list(candidate_ids)
+
+    provider = str(rer.get("provider", "together")).lower()
+    model    = str(rer.get("model", "mixedbread-ai/Mxbai-Rerank-Large-V2"))
+    top_n    = int(rer.get("top_n", 120)) or len(candidate_ids)
+
+    # 1) Fetch snippets for candidates
+    try:
+        id2txt = _fetch_snippets_batch(docs_path, candidate_ids, max_chars=max_chars)
+    except Exception:
+        # If fetching fails, keep original order
+        return list(candidate_ids)
+
+    # Filter out empty/too-short docs; keep an index map back to IDs
+    mins = int((cfg.get("retrieve", {}) or {}).get("min_snippet_len", 80))
+    docs = []
+    id_order = []
+    for did in candidate_ids:
+        txt = (id2txt.get(str(did)) or "").strip()
+        if len(txt) >= mins:
+            docs.append(txt)
+            id_order.append(str(did))
+
+    if not docs:
+        return list(candidate_ids)
+
+    # 2) Call provider
+    try:
+        if provider == "together":
+            import os, time, requests
+            url = "https://api.together.xyz/v1/rerank"
+            key = os.environ.get("TOGETHER_API_KEY", "").strip()
+            if not key:
+                # No key -> skip gracefully
+                return list(candidate_ids)
+            headers = {
+                "Authorization": f"Bearer {key}",
+                "Content-Type": "application/json",
+            }
+            payload = {
+                "model": model,
+                "query": qtext,
+                "documents": docs,          # list[str]
+                "top_n": min(top_n, len(docs)),
+            }
+
+            res = _retry_post(url, headers, payload, timeout=60, retries=3, backoff=1.8, ok_503_coldstart=True)
+            # expected shape: {"results": [{"index": i, "relevance_score": s}, ...], ...}
+            results = (res or {}).get("results") or (res or {}).get("data") or []
+            scores = {}
+            for it in results:
+                # support multiple shapes
+                idx = it.get("index", it.get("document_index", it.get("idx")))
+                sc  = it.get("relevance_score", it.get("score", it.get("relevance", 0.0)))
+                if idx is not None:
+                    try:
+                        scores[int(idx)] = float(sc)
+                    except Exception:
+                        pass
+
+            # 3) Build reranked order for the filtered subset
+            ranked_local_idxs = sorted(range(len(docs)), key=lambda i: scores.get(i, 0.0), reverse=True)
+            reranked_subset = [id_order[i] for i in ranked_local_idxs]
+
+            # 4) Append any dropped/too-short docs after the reranked subset, preserving original order
+            dropped = [str(did) for did in candidate_ids if str(did) not in id_order]
+            out = reranked_subset + dropped
+            # Dedup
+            seen, dedup = set(), []
+            for d in out:
+                if d not in seen:
+                    seen.add(d); dedup.append(d)
+            return dedup
+
+        else:
+            # Unknown provider -> no-op
+            return list(candidate_ids)
+
+    except Exception:
+        # Any failure -> safe fallback
+        return list(candidate_ids)
+
+
+# --- Reranker (public helper) -------------------------------------------------
+def apply_reranker(qtext, candidate_ids, cfg, docs_path, max_chars=700):
+    """
+    Reorder `candidate_ids` using the configured reranker.
+    - Returns a list of doc IDs in descending relevance.
+    - Falls back to the original order if the API is disabled/unavailable.
+
+    Requires:
+      cfg["retrieve"]["rerank"] = {
+        "enabled": true,
+        "provider": "together",
+        "model": "mixedbread-ai/Mxbai-Rerank-Large-V2",
+        "top_n": 120
+      }
+      and TOGETHER_API_KEY in env for provider="together".
+    """
+    rer = ((cfg.get("retrieve", {}) or {}).get("rerank", {}) or {})
+    if not rer.get("enabled", False) or not candidate_ids:
+        return list(candidate_ids)
+
+    provider = str(rer.get("provider", "together")).lower()
+    model    = str(rer.get("model", "mixedbread-ai/Mxbai-Rerank-Large-V2"))
+    top_n    = int(rer.get("top_n", 120)) or len(candidate_ids)
+
+    # 1) Fetch snippets for candidates
+    try:
+        id2txt = _fetch_snippets_batch(docs_path, candidate_ids, max_chars=max_chars)
+    except Exception:
+        # If fetching fails, keep original order
+        return list(candidate_ids)
+
+    # Filter out empty/too-short docs; keep an index map back to IDs
+    mins = int((cfg.get("retrieve", {}) or {}).get("min_snippet_len", 80))
+    docs = []
+    id_order = []
+    for did in candidate_ids:
+        txt = (id2txt.get(str(did)) or "").strip()
+        if len(txt) >= mins:
+            docs.append(txt)
+            id_order.append(str(did))
+
+    if not docs:
+        return list(candidate_ids)
+
+    # 2) Call provider
+    try:
+        if provider == "together":
+            import os, time, requests
+            url = "https://api.together.xyz/v1/rerank"
+            key = os.environ.get("TOGETHER_API_KEY", "").strip()
+            if not key:
+                # No key -> skip gracefully
+                return list(candidate_ids)
+            headers = {
+                "Authorization": f"Bearer {key}",
+                "Content-Type": "application/json",
+            }
+            payload = {
+                "model": model,
+                "query": qtext,
+                "documents": docs,          # list[str]
+                "top_n": min(top_n, len(docs)),
+            }
+
+            res = _retry_post(url, headers, payload, timeout=60, retries=3, backoff=1.8, ok_503_coldstart=True)
+            # expected shape: {"results": [{"index": i, "relevance_score": s}, ...], ...}
+            results = (res or {}).get("results") or (res or {}).get("data") or []
+            scores = {}
+            for it in results:
+                # support multiple shapes
+                idx = it.get("index", it.get("document_index", it.get("idx")))
+                sc  = it.get("relevance_score", it.get("score", it.get("relevance", 0.0)))
+                if idx is not None:
+                    try:
+                        scores[int(idx)] = float(sc)
+                    except Exception:
+                        pass
+
+            # 3) Build reranked order for the filtered subset
+            ranked_local_idxs = sorted(range(len(docs)), key=lambda i: scores.get(i, 0.0), reverse=True)
+            reranked_subset = [id_order[i] for i in ranked_local_idxs]
+
+            # 4) Append any dropped/too-short docs after the reranked subset, preserving original order
+            dropped = [str(did) for did in candidate_ids if str(did) not in id_order]
+            out = reranked_subset + dropped
+            # Dedup
+            seen, dedup = set(), []
+            for d in out:
+                if d not in seen:
+                    seen.add(d); dedup.append(d)
+            return dedup
+
+        else:
+            # Unknown provider -> no-op
+            return list(candidate_ids)
+
+    except Exception:
+        # Any failure -> safe fallback
+        return list(candidate_ids)
+    
+
 # --- Keyword vote distribution (non-uniform, no-API)-------------------------------
+
 def _fetch_snippets(documents_path, ids, max_chars=700):
     return _fetch_snippets_batch(documents_path, ids, max_chars=max_chars)
 
@@ -467,7 +670,6 @@ def _unique_terms_per_option(options):
             keep = set(tail[-2:]) if tail else set()
         uniq.append(keep)
     return uniq
-
 
 def get_patterns_for_options(options, cfg):
     """
@@ -745,18 +947,18 @@ def _ensure_allowed_model(model_name: str):
     return
 
 
-# --- Zero-shot router ---------------------------------------------------------
-
+# --- Hugging Face zero-shot (local) -------------------------------------------
 def zero_shot_distribution_hfapi(options, supports, docs_path, top_docs=10, model="facebook/bart-large-mnli"):
-    # Fallback to HF pipeline only if transformers + a backend exist
+    # Local transformers pipeline (requires torch+transformers installed)
     if pipeline is None:
         raise RuntimeError("transformers not installed")
-    id2txt = _fetch_snippets_batch(docs_path, supports[:top_docs], max_chars=400)
-    clf = pipeline("zero-shot-classification", model=model)
+    id2txt = _fetch_snippets_batch(docs_path, supports[:top_docs], max_chars=700)
+    clf = pipeline("zero-shot-classification", model=model, device=-1)
     votes = {opt: 0.0 for opt in options}
     for rank, did in enumerate(supports[:top_docs]):
         txt = id2txt.get(str(did), "")
-        if not txt: continue
+        if not txt:
+            continue
         w = 1.0 / (rank + 1)
         res = clf(txt, options, multi_label=True)
         labels = res.get("labels", []); scores = res.get("scores", [])
@@ -766,6 +968,94 @@ def zero_shot_distribution_hfapi(options, supports, docs_path, top_docs=10, mode
     Z = sum(votes.values()) or 1.0
     return {k: votes[k] / Z for k in options}
 
+# --- Hugging Face zero-shot (Inference API; no local installs) ----------------
+def _hf_api_post(url, headers, payload, timeout=30, retries=4, backoff=1.8):
+    delay = 1.5
+    for i in range(retries):
+        try:
+            r = requests.post(url, headers=headers, json=payload, timeout=timeout)
+            # Handle common transient statuses
+            if r.status_code in (503, 524, 408, 502):  # service unavailable / timeout / gateway
+                time.sleep(delay); delay *= backoff; continue
+            if r.status_code == 429:  # rate limited
+                # Respect suggested wait if present
+                wait = float(r.headers.get("Retry-After", "2"))
+                time.sleep(max(wait, delay)); delay *= backoff; continue
+            r.raise_for_status()
+            return r.json()
+        except Exception as e:
+            last = e
+            time.sleep(delay); delay *= backoff
+    # bubble the last error
+    raise last
+
+def zero_shot_distribution_hf_inferenceapi(
+    options, supports, docs_path, top_docs=10,
+    model="facebook/bart-large-mnli", timeout=30
+):
+    """
+    Robust HF Inference API zero-shot:
+      - validates token + model once (preflight)
+      - retries 503/429 with backoff
+      - falls back to a safe default model on 404
+    """
+    token = os.getenv("HUGGINGFACEHUB_API_TOKEN") or os.getenv("HF_API_TOKEN")
+    if not token:
+        raise RuntimeError("Set HUGGINGFACEHUB_API_TOKEN to use HF Inference API")
+    headers = {"Authorization": f"Bearer {token}"}
+    base_url = f"https://api-inference.huggingface.co/models/{model}"
+
+    # --- Preflight: detect 404 quickly and optionally fall back
+    try:
+        probe = _hf_api_post(
+            base_url, headers,
+            {"inputs": "ping", "parameters": {"candidate_labels": ["a","b"]}},
+            timeout=timeout, retries=2
+        )
+    except requests.HTTPError as e:
+        if getattr(e, "response", None) and e.response.status_code == 404:
+            # auto-fallback to a known-good model
+            print(f"[HF API] Model not found: {model}. Falling back to facebook/bart-large-mnli")
+            model = "facebook/bart-large-mnli"
+            base_url = f"https://api-inference.huggingface.co/models/{model}"
+        else:
+            # transient errors will be retried in normal loop; rethrow others
+            pass
+    except Exception:
+        # ignore probe failures (could be transient); main loop will retry
+        pass
+
+    id2txt = _fetch_snippets_batch(docs_path, supports[:top_docs], max_chars=700)
+    votes = {opt: 0.0 for opt in options}
+
+    for rank, did in enumerate(supports[:top_docs]):
+        txt = id2txt.get(str(did), "")
+        if not txt:
+            continue
+        w = 1.0 / (rank + 1)
+        payload = {
+            "inputs": txt,
+            "parameters": {"candidate_labels": options, "multi_label": True}
+        }
+        try:
+            data = _hf_api_post(base_url, headers, payload, timeout=timeout, retries=4)
+            # Normalize shapes: some backends return a list
+            if isinstance(data, list) and data:
+                data = data[0]
+            labels = data.get("labels", []) or []
+            scores = data.get("scores", []) or []
+            dist = {lab: sc for lab, sc in zip(labels, scores)}
+        except Exception as e:
+            print(f"[HF API] zero-shot error for {model}: {e}")
+            dist = {}
+        for opt in options:
+            votes[opt] += w * float(dist.get(opt, 0.0))
+
+    Z = sum(votes.values()) or 1.0
+    return {k: votes[k] / Z for k in options}
+
+
+# --- Router -------------------------------------------------------------------
 def zero_shot_distribution_router(options, supports, docs_path, top_docs, cfg):
     def _uniform():
         n = max(1, len(options))
@@ -779,18 +1069,35 @@ def zero_shot_distribution_router(options, supports, docs_path, top_docs, cfg):
             return together_zero_shot_distribution(options, supports, docs_path, top_docs=top_docs, model=model)
         except Exception as e:
             print(f"[ZS] Together failed: {e}. Falling back to HF.")
+            # Try local HF then API
             try:
-                return zero_shot_distribution_hfapi(options, supports, docs_path, top_docs=top_docs)
+                return zero_shot_distribution_hfapi(options, supports, docs_path, top_docs=top_docs,
+                                                    model=(tcfg.get("hf_model") or "facebook/bart-large-mnli"))
             except Exception as e2:
-                print(f"[ZS] HF also failed: {e2}. Using uniform.")
-                return _uniform()
-    else:
+                print(f"[ZS] HF local failed: {e2}. Trying HF Inference API.")
+                try:
+                    return zero_shot_distribution_hf_inferenceapi(
+                        options, supports, docs_path, top_docs=top_docs,
+                        model=(tcfg.get("hf_model") or "facebook/bart-large-mnli"))
+                except Exception as e3:
+                    print(f"[ZS] HF API failed: {e3}. Using uniform.")
+                    return _uniform()
+    else:  # pref == "hf"
+        # Prefer local HF if installed; otherwise use the Inference API
         try:
-            return zero_shot_distribution_hfapi(options, supports, docs_path, top_docs=top_docs)
+            return zero_shot_distribution_hfapi(options, supports, docs_path, top_docs=top_docs,
+                                                model=((cfg.get('predict', {}).get('together', {}) or {}).get('hf_model')
+                                                       or "facebook/bart-large-mnli"))
         except Exception as e:
-            print(f"[ZS] HF failed: {e}. Using uniform.")
-            return _uniform()
-
+            print(f"[ZS] HF local failed: {e}. Trying HF Inference API.")
+            try:
+                return zero_shot_distribution_hf_inferenceapi(
+                    options, supports, docs_path, top_docs=top_docs,
+                    model=((cfg.get('predict', {}).get('together', {}) or {}).get('hf_model')
+                           or "facebook/bart-large-mnli"))
+            except Exception as e2:
+                print(f"[ZS] HF API failed: {e2}. Using uniform.")
+                return _uniform()
 
 
 # --- Main run (extrinsic) -----------------------------------------------------
@@ -890,7 +1197,7 @@ def run(cfg):
         else:
             ids = bm25_ids
 
-        # 2.5) Rerank
+        # 2.5) Rerank the *fused* head (recommended)
         t1 = time.time()
         if rr_cfg.get("enabled", False) and ids:
             head_n = min(rr_top_n, len(ids))
@@ -949,9 +1256,21 @@ def run(cfg):
                 )
 
         elif method == "hf_zero_shot":
-            dist = zero_shot_distribution_hfapi(
-                options, ids_pred, docs_path, top_docs=top_docs_for_vote
-                )
+            token = os.getenv("HUGGINGFACEHUB_API_TOKEN") or os.getenv("HF_API_TOKEN")
+            if not token:
+                raise RuntimeError("HUGGINGFACEHUB_API_TOKEN is not set; required for hf_zero_shot via Inference API.")
+
+            hf_model = ((cfg.get("predict", {}).get("together", {}) or {}).get("hf_model")) or "facebook/bart-large-mnli"
+            try:
+                dist = zero_shot_distribution_hf_inferenceapi(
+                    options, ids_pred, docs_path,
+                    top_docs=top_docs_for_vote, model=hf_model
+                    )
+            except Exception as e:
+                print(f"[HF API] error for model '{hf_model}': {e}. Falling back to 'facebook/bart-large-mnli'.")
+                dist = zero_shot_distribution_hf_inferenceapi(options, ids_pred, docs_path,
+                                                              top_docs=top_docs_for_vote, model="facebook/bart-large-mnli"
+                                                              )
 
         elif method == "together_zero_shot":
             dist = zero_shot_distribution_router(
@@ -959,21 +1278,37 @@ def run(cfg):
                 )
 
         elif method == "blend_zs_keyword":
-            kv = keyword_vote_distribution(
-                query_text, options, ids_pred, docs_path,
-                top_docs=top_docs_for_vote, alpha=alpha, temperature=temperature, cfg=cfg
-                )
+            # 1) keyword-vote
+            kv = keyword_vote_distribution(query_text, options, ids_pred, docs_path,
+                                top_docs=top_docs_for_vote, alpha=alpha, temperature=temperature, cfg=cfg
+                                )
+
+            # 2) zero-shot via router (Together or HF, per config)
             try:
-                zs = zero_shot_distribution_router(
-                    options, ids_pred, docs_path, top_docs_for_vote, cfg=cfg
-                    )
+                zs = zero_shot_distribution_router(options, ids_pred, docs_path, 
+                                                   top_docs_for_vote, cfg)
             except Exception as e:
                 print(f"[ZS] blend route failed: {e}")
-                zs = {opt: 1.0/len(options) for opt in options}
+                zs = {opt: 1.0 / max(1, len(options)) for opt in options}
+
+            # 3) blend
             beta = float(pcfg.get("blend_beta", 0.6))
-            dist = {opt: beta*zs.get(opt,0.0) + (1.0-beta)*kv.get(opt,0.0) for opt in options}
-            Z = sum(dist.values()) or 1.0
-            dist = {k: v/Z for k, v in dist.items()}
+            if beta < 0.0: beta = 0.0
+            if beta > 1.0: beta = 1.0
+            dist = {}
+            for opt in options:
+                p_zs = float(zs.get(opt, 0.0))
+                p_kv = float(kv.get(opt, 0.0))
+                dist[opt] = beta * p_zs + (1.0 - beta) * p_kv
+
+            # 4) renormalize (and uniform fallback if degenerate)
+            Z = sum(dist.values())
+            if Z <= 0.0:
+                u = 1.0 / max(1, len(options))
+                dist = {opt: u for opt in options}
+            else:
+                dist = {k: v / Z for k, v in dist.items()}
+
 
         else:
             print(f"[Warn] Unknown predict.method='{method}', falling back to uniform.")
@@ -1006,7 +1341,7 @@ def run(cfg):
             ),
         })
 
-    # 5) Write CSV
+    # 5) Write CSV (new layout)
     out_csv = cfg["run"]["extrinsic"]["output_csv"]
     os.makedirs(os.path.dirname(out_csv), exist_ok=True)
     with open(out_csv, "w", newline="", encoding="utf-8") as f:
@@ -1014,25 +1349,32 @@ def run(cfg):
         writer.writeheader()
         writer.writerows(out_rows)
     print(f"[Run] Wrote {len(out_rows)} rows to {out_csv} in {time.time()-start:.2f}s")
-    
+
+
 # --- CLI ----------------------------------------------------------------------
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Run retrieval and prediction pipeline.")
-    parser.add_argument("--config", type=str, default="config.yaml", help="Path to config YAML file")
-    parser.add_argument("--api_key", type=str, help="Together API key (optional, overrides env)")
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--config", type=str, default="config.yaml")
+    parser.add_argument("--api_key", type=str, default=None)
+    parser.add_argument("--disable-dense", action="store_true", help="Ignore dense retrieval at run time")
+    parser.add_argument("--force-numpy-dense", action="store_true", help="Use NumPy dense backend even if FAISS exists")
     args = parser.parse_args()
 
-    # --- Load config ---
     with open(args.config, "r", encoding="utf-8") as f:
         cfg = yaml.safe_load(f)
 
-    # --- Apply Together API key ---
+    # Apply API key provided via CLI to environment (used by Together calls)
     if args.api_key:
-        os.environ["TOGETHER_API_KEY"] = args.api_key
-        print(f"[Init] Using Together API key from CLI argument (length={len(args.api_key)} chars)")
-    else:
-        if not os.environ.get("TOGETHER_API_KEY"):
-            print("[Warning] No Together API key provided via CLI or environment. Rerank/zero-shot may fail.")
+        os.environ.setdefault("TOGETHER_API_KEY", args.api_key)
 
-    # --- Run main pipeline ---
+    # env/flag overrides for dense
+    dense_cfg = cfg.setdefault("index", {}).setdefault("dense", {})
+    run_dense_env = os.environ.get("RUN_DENSE", "").lower()
+    if args.disable_dense or run_dense_env in {"0", "false", "no"}:
+        dense_cfg["enabled"] = False
+
+    force_numpy_env = os.environ.get("FORCE_NUMPY_DENSE", "").lower()
+    if args.force_numpy_dense or force_numpy_env in {"1", "true", "yes"}:
+        dense_cfg["force_numpy"] = True  # your loader can ignore or use this flag
+
     run(cfg)

@@ -36,7 +36,7 @@ index:
       stem: true
     phrase: true
     bm25: { k1: 1.2, b: 0.75 }
-    field_B:  { title: 0.20, description: 0.60, post_content: 0.60, content: 0.75, body: 0.80 }
+    field_B: { title: 0.2, description: 0.6, post_content: 0.6, content: 0.75}
   dense:
     enabled: true
     normalize: true
@@ -71,7 +71,7 @@ predict:
     hf_model: "facebook/bart-large-mnli"
   top_docs_for_vote: 20
   temperature: 0.85
-  smoothing_alpha: 0.10
+  smoothing_alpha: 0.1
   blend_beta: 0.7  
   lexicons:
     likert_5_commonness:
@@ -193,12 +193,12 @@ predict:
 run:
   intrinsic:
     eval_reranker: true
-    candidate_k: 100
-    #out_dir: ./reports/intrinsic/bm25_dense_togetherzs 
-    use_probe_supports: false
+    candidate_k: 200
+    #out_dir: ./reports/intrinsic/full_pipeline
+    use_probe_supports: true
     bm25_support_k: 50
   extrinsic:
-    output_csv: ./reports/extrinsic/bm25_dense_rerank_zs_tuned_1610/submission.csv
+    output_csv: ./reports/extrinsic/E1_bm25_dense_rerank_zs_1710/submission.csv
     ascii_only: true
 
 logging: { level: INFO, dir: ./artifacts/logs }
