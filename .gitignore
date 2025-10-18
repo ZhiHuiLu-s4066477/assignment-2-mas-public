@@ -220,6 +220,9 @@ __pycache__/
 *.pyc
 .venv/
 .DS_Store
+**/.DS_Store
+!reports/
+!reports/**
 *.log
 data/
 artifacts/
@@ -248,3 +251,7 @@ artifacts/logs/*
 *.npz
 *.pdf
 *.ipynb_checkpoints
+
+# macOS system files
+.DS_Store
+**/.DS_Store
