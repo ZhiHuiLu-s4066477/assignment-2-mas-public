@@ -1,5 +1,5 @@
 seed: 42
-mode: mini  # mini | full | final_submission
+mode: full  # mini | full | final_submission
 
 data:
   mini:
@@ -62,7 +62,7 @@ retrieve:
   tie_break: "doc_id"
   supports: { target_k: 100, pad_from: "bm25" }
   rerank:
-    enabled: true     
+    enabled: false     
     provider: "together"
     model: "mixedbread-ai/Mxbai-Rerank-Large-V2"
     top_n: 120
@@ -198,11 +198,11 @@ run:
   intrinsic:
     eval_reranker: true
     candidate_k: 200
-    #out_dir: ./reports/intrinsic/full_pipeline
+    out_dir: .artifacts/reports/intrinsic/dense_fuse_togetherzs_norerank
     use_probe_supports: true
     bm25_support_k: 50
   extrinsic:
-    output_csv: ./test/test_mini_mode_3/submission.csv
+    #output_csv: .artifacts/reports/extrinsic/*/submission.csv
     ascii_only: true
 
 logging: { level: INFO, dir: ./artifacts/logs }
