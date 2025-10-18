@@ -1,36 +1,54 @@
 # probes/make_probes.py
 """
-Generate intrinsic probes for ranker and classifier.
+Generate intrinsic probe sets for the MAS system.
 
-- Uses config.yaml to locate data/index and probe outputs.
-- Builds N probes sampled from the dev set (seeded).
+What it does
+------------
+Creates small probe files for testing retrieval and classification.
+
+- Uses config.yaml to find data, index, and output paths
+- Samples N probes from the dev set (seeded for reproducibility)
 - For each probe:
-    * Ranker probe: {query, gold_doc_id}  (first support)
-    * Classifier probe: {question, options, gold, support_ids: [top-K ids]}
+    * Ranker: {"query", "gold_doc_id"} — first retrieved doc is gold
+    * Classifier: {"question", "options", "gold", "support_ids": [...]}
+
+Usage
+-----
+python -m probes.make_probes --config config.yaml
+
+Inputs
+------
+- Questions: data/dev/dev.json (or mini)
+- Ground truth: data/dev/dev_groundtruth.json
+- Whoosh index: built via index/build.py
+
+Outputs
+-------
+- data/probes/ranker_15.jsonl
+- data/probes/classifier_15.jsonl
+
+Each line is one example for intrinsic evaluation.
 """
 
 import os, sys, json, yaml, random, argparse
 from typing import Dict, List, Tuple
 from whoosh import index
-
-# Ensure repo root is importable
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
-# Import helpers from pipeline
-from mas_survey.run import normalize_query, maybe_expand_query, retrieve_ids  # noqa: E402
+# import helpers from pipeline
+from mas_survey.run import normalize_query, maybe_expand_query, retrieve_ids 
 
 
 def _load_json(path: str):
+    """Load a JSON file and return its contents."""
     with open(path, "r", encoding="utf-8") as f:
         return json.load(f)
 
 
 def _resolve_cfg_paths(cfg: Dict, key: str, mode: str) -> str:
-    """
-    Helper to pick mini/full paths using the top-level `mode` in the config.
-    """
+    """Return the correct data path for mini/full mode."""
     if mode == "mini":
         return cfg["data"]["mini"][key]
     return cfg["data"]["full"][key]
@@ -39,8 +57,18 @@ def _resolve_cfg_paths(cfg: Dict, key: str, mode: str) -> str:
 def _pick_support_ids(
     ix, query_norm: str, cfg: Dict, topk_search: int, k1: float, b: float, supports_k: int
 ) -> List[str]:
-    """
-    Retrieve a candidate list for a question and return top-K unique doc IDs as strings.
+    """Retrieve BM25 results and return the top-K unique doc IDs.
+
+    Inputs:
+        ix: Whoosh index.
+        query_norm (str): Normalised question text.
+        cfg (dict): Full YAML config.
+        topk_search (int): Max number of hits to retrieve.
+        k1, b (float): BM25 parameters.
+        supports_k (int): Number of support IDs to keep.
+
+    Returns:
+        list[str]: Top-K unique document IDs.
     """
     ids = retrieve_ids(
         ix,
@@ -67,9 +95,7 @@ def _pick_support_ids(
 
 
 def _collect_items(qs: Dict, gold: Dict) -> List[Tuple[str, List[str], str]]:
-    """
-    Turn question/gold dicts into [(qtext, options, gold_opt), ...].
-    """
+    """Convert question/gold dicts into [(question, options, gold_option), ...]."""
     items: List[Tuple[str, List[str], str]] = []
     for qtext, obj in qs.items():
         # gold distribution for this question
@@ -85,7 +111,14 @@ def _collect_items(qs: Dict, gold: Dict) -> List[Tuple[str, List[str], str]]:
 
 
 def main(config_path: str = "config.yaml"):
-    # ---- Load config & defaults
+    """Main probe generation routine.
+
+    Steps:
+      1. Load config, dev questions, and ground truth.
+      2. Randomly sample N question–option pairs.
+      3. Retrieve supports via BM25.
+      4. Save both ranker and classifier probe files.
+    """
     cfg = yaml.safe_load(open(config_path, "r", encoding="utf-8"))
 
     mode = cfg.get("mode", "mini")  # "mini" | "full"
@@ -99,7 +132,7 @@ def main(config_path: str = "config.yaml"):
     out_ranker = pg.get("out_ranker") or "data/probes/ranker_15.jsonl"
     out_classifier = pg.get("out_classifier") or "data/probes/classifier_15.jsonl"
 
-    # Params
+    # Get parameters
     N = int(pg.get("n", 15))
     seed = int(pg.get("seed", 42))
     supports_k = int(pg.get("supports_k", 5))  # <— NEW: how many support doc IDs per probe

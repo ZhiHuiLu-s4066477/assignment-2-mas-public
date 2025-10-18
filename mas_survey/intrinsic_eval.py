@@ -1,4 +1,40 @@
 # intrinsic_eval.py
+"""
+Intrinsic evaluation tools for the MAS system.
+
+What it checks
+--------------
+Ranker:
+  - MRR@k, Recall@k, Hit rate
+  - Pearson correlation of inverse rank vs found@k
+
+Classifier:
+  - Accuracy over probes
+
+Usage
+-----
+python -m intrinsic_eval --config config.yaml
+
+Inputs
+------
+- Whoosh index (mini/full)
+- documents.jsonl
+- Probe files:
+    ranker_path -> {query, gold_doc_id}
+    classifier_path -> {question, options, gold, [support_ids]}
+
+Extras
+------
+- Dense retrieval (PRF + FAISS/NumPy) if enabled
+- Reranking via Together API (requires TOGETHER_API_KEY)
+
+Outputs
+-------
+- Prints metrics to console
+- If run.intrinsic.out_dir is set:
+    saves latest.json, timestamped JSON, and a short .txt summary
+"""
+
 import os, sys, json, math, argparse, yaml
 from datetime import datetime
 from whoosh import index
@@ -18,6 +54,13 @@ from mas_survey.run import (
 
 # ------------------------------ IO helpers ------------------------------------
 def load_jsonl(path):
+    """Read a .jsonl file and yield one JSON object per line.
+
+    Args: path (str): File path to the .jsonl file.
+
+    Yields: dict: Parsed JSON data from each non-empty line.
+    """
+
     with open(path, "r", encoding="utf-8") as f:
         for line in f:
             line = line.strip()
@@ -27,7 +70,15 @@ def load_jsonl(path):
 
 # ------------------------------ Metrics ---------------------------------------
 def pearson_r(x, y):
-    """Computes Pearson r, NaN for zero-variance or short vectors."""
+    """Compute Pearson r; returns NaN for zero-variance or short vectors.
+
+    Inputs:
+        x (list[float]): First series.
+        y (list[float]): Second series.
+
+    Returns:
+        float: Pearson correlation coefficient or NaN.
+    """
     import statistics, math as _m
     if x is None or y is None or len(x) != len(y) or len(x) < 2:
         return float('nan')
@@ -42,6 +93,28 @@ def pearson_r(x, y):
 
 # ------------------------------ Ranker: BM25-only -----------------------------
 def ranker_intrinsic(cfg, ix, probes_path, limit=200, k_mrr=50, k_recalls=(10, 50), pearson_k=50, verbose=False):
+    """Evaluate BM25 retrieval on probe queries.
+
+    Metrics:
+      - MRR@k_mrr
+      - Recall@k for each value in k_recalls
+      - Hit rate at `limit` (any correct doc in top-`limit`)
+      - Average rank of gold documents
+      - Pearson correlation between inverse rank and found@pearson_k
+
+    Inputs:
+      cfg (dict): Loaded YAML config.
+      ix (whoosh.index.FileIndex): Open Whoosh index.
+      probes_path (str): JSONL file with {"query", "gold_doc_id"}.
+      limit (int): Top-k results to retrieve per query.
+      k_mrr (int): k value for MRR@k.
+      k_recalls (tuple[int, ...]): k values for Recall@k.
+      pearson_k (int): k for the found@k indicator.
+      verbose (bool): Print extra info if True.
+
+    Returns:
+       dict: Summary of evaluation metrics.
+    """
     k1 = float(cfg["index"]["sparse"]["bm25"]["k1"])
     b  = float(cfg["index"]["sparse"]["bm25"]["b"])
 
@@ -98,6 +171,41 @@ def ranker_intrinsic_reranked(cfg, ix, probes_path, docs_path,
                               bm25_k=None, dense_k=None, cand_k=None,
                               k_mrr=50, k_recalls=(10, 50), pearson_k=50,
                               target_support_k=None):
+    """Evaluate retrieval after fusion and optional reranking.
+
+    Steps:
+       1) BM25 retrieval
+       2) Optional dense search (PRF centroid)
+       3) RRF fusion + candidate truncation (cand_k)
+       4) Optional Together rerank (if enabled)
+       5) Optional fixed-size supports (target_support_k)
+       6) Compute metrics on final list
+
+    Metrics:
+     - MRR@k_mrr
+     - Recall@k for each value in k_recalls
+     - Hit rate at len(eval_list): shown as "hit_rate@<target_support_k or cand_k>"
+     - Average rank of correct docs
+     - Pearson correlation between inverse rank and found@pearson_k
+
+    Inputs:
+      cfg (dict): Loaded YAML config.
+      ix (whoosh.index.FileIndex): Open Whoosh index.
+      probes_path (str): JSONL file with {"query", "gold_doc_id"}.
+      docs_path (str): Path to documents.jsonl (for reranking).
+      bm25_k (int | None): BM25 top-k, defaults to config.
+      dense_k (int | None): Dense top-k, defaults to config.
+      cand_k (int | None): Fused candidate cutoff.
+      k_mrr (int): k value for MRR@k.
+      k_recalls (tuple[int, ...]): k values for Recall@k.
+      pearson_k (int): k for found@k indicator.
+      target_support_k (int | None): Evaluate on a padded list of this size.
+
+    Returns:
+      dict: Summary of metrics.
+    """
+
+    
     rcfg = (cfg.get("retrieve", {}) or {})
     bm25_k = int(bm25_k or rcfg.get("bm25_topk", 200))
     dense_k = int(dense_k or rcfg.get("dense_topk", 400))
@@ -129,7 +237,7 @@ def ranker_intrinsic_reranked(cfg, ix, probes_path, docs_path,
         gold  = str(ex["gold_doc_id"])
         qnorm = normalize_query(qtext, ascii_only=False)
 
-        # 1) BM25
+        # BM25
         bm25_ids = retrieve_ids(ix, qnorm, topk=bm25_k, k1=k1, b=b, keep_top_pct=100, precise_min=1)
         bm25_ids = [d for d in bm25_ids if (not corpus_ids) or (str(d) in corpus_ids)]
 
@@ -138,7 +246,7 @@ def ranker_intrinsic_reranked(cfg, ix, probes_path, docs_path,
             bm25_cov = sum(1 for d in bm25_ids if str(d) in emb_keys)
             print(f"[DBG] PRF seed coverage: {bm25_cov}/{len(bm25_ids)}")
 
-        # 2) Dense via PRF centroid (optional)
+        # Dense via PRF centroid (optional)
         if dense is not None:
             prf_vec   = prf_vector_weighted(bm25_ids, dense["emb_map"], topm=prf_topm)
             dense_ids = dense_search(prf_vec, dense, topk=dense_k, dense_sim_min=dense_sim_min) if prf_vec is not None else []
@@ -146,16 +254,16 @@ def ranker_intrinsic_reranked(cfg, ix, probes_path, docs_path,
         else:
             dense_ids = []
 
-        # 3) RRF fuse → candidates
+        # RRF fuse -> candidates
         fused = rrf_fuse(bm25_ids, dense_ids, rrf_k=rrf_k)
         candidates = dedup_preserve_order(fused)
         if cand_k > 0:
             candidates = candidates[:cand_k]
 
-        # --- candidates (debug)
+        # candidates (debug)
         print(f"[DBG] bm25={len(bm25_ids)} dense={len(dense_ids)} cand={len(candidates)}")
 
-        # 4) Rerank (if enabled)
+        # Rerank (if enabled)
         rer_cfg = (rcfg.get("rerank", {}) or {})
         if rer_cfg.get("enabled", False) and candidates:
             ranked = apply_reranker(qnorm, candidates, cfg, docs_path)
@@ -165,7 +273,7 @@ def ranker_intrinsic_reranked(cfg, ix, probes_path, docs_path,
         else:
             ranked = candidates
 
-        # 5) Optional fixed-size supports
+        # Optional fixed-size supports
         eval_list = ranked
         if target_support_k and target_support_k > 0:
             eval_list = build_supports(
@@ -175,7 +283,7 @@ def ranker_intrinsic_reranked(cfg, ix, probes_path, docs_path,
                 corpus_ids=corpus_ids
             )
 
-        # 6) Metrics
+        # Metrics
         try:
             r0 = eval_list.index(gold)
             r1 = r0 + 1
@@ -211,6 +319,24 @@ def ranker_intrinsic_reranked(cfg, ix, probes_path, docs_path,
 
 # ------------------------------ Classifier ------------------------------------
 def classifier_intrinsic(cfg, ix, probes_path, docs_path):
+    """Evaluate the classifier (keyword_vote, together_zero_shot, or blend).
+
+    Probe format: JSONL with {"question", "options", "gold", ["support_ids"]}
+
+    Process:
+      - Optionally expand supports using BM25
+      - Generate option probabilities with the selected method
+      - Choose the top option (argmax) and compute overall accuracy
+
+    Inputs:
+       cfg (dict): Loaded YAML config.
+       ix (whoosh.index.FileIndex): Open Whoosh index.
+       probes_path (str): Path to classifier probes JSONL.
+       docs_path (str): Path to documents.jsonl.
+
+    Returns: dict: {"accuracy": float, "n": int}
+    """
+
     pcfg = (cfg.get("predict", {}) or {})
     alpha       = float(pcfg.get("smoothing_alpha", 0.0))
     temperature = float(pcfg.get("temperature", 0.85))
@@ -295,6 +421,12 @@ def classifier_intrinsic(cfg, ix, probes_path, docs_path):
 
 # ------------------------------ Save results ----------------------------------
 def _save_intrinsic(out_dir: str, payload: dict):
+    """Save intrinsic results to JSON (latest + timestamped) and a short TXT summary.
+
+    Inputs:
+        out_dir (str): Output directory.
+        payload (dict): Results object.
+    """
     os.makedirs(out_dir, exist_ok=True)
     ts = datetime.now().strftime("%Y%m%d-%H%M%S")
     json_path   = os.path.join(out_dir, f"results_{ts}.json")
@@ -340,9 +472,16 @@ def _save_intrinsic(out_dir: str, payload: dict):
 
 # ------------------------------ Main ------------------------------------------
 def main():
+    """CLI entry point for intrinsic evaluation.
+
+    Reads config, runs ranker/classifier evaluations if paths are provided,
+    prints summaries, and writes outputs if configured.
+    """
     p = argparse.ArgumentParser()
-    p.add_argument("--config", default="config.yaml")
+    p.add_argument("--config", default="config.yaml", help="Path to config.yaml")
+    p.add_argument("--api_key", type=str, default=None, help="Together API key (optional)")
     args = p.parse_args()
+    
     cfg = yaml.safe_load(open(args.config, "r", encoding="utf-8"))
 
     mode      = cfg.get("mode", "mini")
