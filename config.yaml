@@ -42,7 +42,7 @@ index:
     bm25: { k1: 1.2, b: 0.75 }
     field_B: { title: 0.2, description: 0.6, post_content: 0.6, content: 0.75}
   dense:
-    enabled: true
+    enabled: false
     normalize: true
     engine: faiss
     dir_mini: ./artifacts/index/faiss_mini
@@ -62,7 +62,7 @@ retrieve:
   tie_break: "doc_id"
   supports: { target_k: 100, pad_from: "bm25" }
   rerank:
-    enabled: false     
+    enabled: true     
     provider: "together"
     model: "mixedbread-ai/Mxbai-Rerank-Large-V2"
     top_n: 120
@@ -198,7 +198,7 @@ run:
   intrinsic:
     eval_reranker: true
     candidate_k: 200
-    out_dir: .artifacts/reports/intrinsic/dense_fuse_togetherzs_norerank
+    out_dir: .artifacts/reports/intrinsic/bm25_rerank_togetherzs
     use_probe_supports: true
     bm25_support_k: 50
   extrinsic:
