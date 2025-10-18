@@ -87,7 +87,10 @@ Creates the submission CSV at:
     ├── submission_js.csv              # Output submission file
     └── reports/                       # Intrinsic evaluation results (JSON + TXT)
 ```
-
+NOTE: 
+The full dataset files — documents.jsonl and id_to_embedding.npz — are excluded from the remote GitHub Classroom repository due to their large size.
+These files must be manually added to the data/ directory before running the system in full mode.
+The repository includes mini versions (mini_documents.jsonl, mini_dev.json) for CPU-only quick tests.
 ---
 
 ## Config Overview (`config.yaml`)
@@ -145,8 +148,8 @@ question,distribution,supports
 - `distribution` — JSON object mapping each option string to probabilities that **sum to 1.0 ± 1e-6**  
 - `supports` — JSON array of **unique document IDs**
 
->On full dataset runs: 100 supports per question.
->On mini runs: fewer supports are retrieved for faster debugging.
+> On full dataset runs: 100 supports per question.
+> On mini runs: still targets 100 by default (configurable); may be lower if the mini corpus is small.
 
 ---
 
@@ -164,10 +167,10 @@ question,distribution,supports
 
 | Step | Command | Output |
 |------|----------|--------|
-| Build Index | `python -m index.build config.yaml --api_key dummy` | Whoosh/FAISS indexes |
+| Build Index | `python -m index.build config.yaml --api_key <YOUR_KEY>` | Whoosh/FAISS indexes |
 | Make Probes | `python -m probes.make_probes --config config.yaml` | Ranker/classifier probe files |
-| Intrinsic Eval | `python -m intrinsic_eval --config config.yaml --api_key key` | Metrics + JSON/TXT summary |
-| Full Run | `python -m mas_survey.run --config config.yaml --api_key key` | submission_js.csv |
+| Intrinsic Eval | `python -m mas_survey.intrinsic_eval --config config.yaml --api_key <YOUR_KEY>` | Metrics + JSON/TXT summary |
+| Full Run | `python -m mas_survey.run --config config.yaml --api_key <YOUR_KEY>` | submission.csv |
 
 ---
 
