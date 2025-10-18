@@ -239,3 +239,12 @@ artifacts/logs/*
 *.npz
 *.pdf
 *.ipynb_checkpoints
+/data/documents.jsonl
+/data/id_to_embedding.npz
+.venv*/
+__pycache__/
+artifacts/index/*
+artifacts/logs/*
+*.npz
+*.pdf
+*.ipynb_checkpoints
