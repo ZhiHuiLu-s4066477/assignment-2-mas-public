@@ -1,0 +1,3 @@
+Ranker BM25: MRR@50=0.379  Recall@10=0.467  Recall@50=0.600  Hit@200=0.800  Pearson=0.677  (n=15)
+Ranker Reranked: MRR@50=0.086  Recall@10=0.333  Recall@50=0.533  hit_rate@200=0.667  Pearson=0.602  (n=15)
+Classifier: Acc=0.467  (n=15)

@@ -1,0 +1,20 @@
+{
+  "config_path": "/Users/zhihuilu/Desktop/ManagingData/assignment-2-multi-agent-system-joannelu1213/config.yaml",
+  "mode": "full",
+  "timestamp": "2025-10-15T20:35:07",
+  "results": {
+    "ranker_bm25": {
+      "mrr@50": 0.3794137022397892,
+      "recall@10": 0.4666666666666667,
+      "recall@50": 0.6,
+      "hit_rate@200": 0.8,
+      "avg_rank_found": 35.75,
+      "pearson(invrank, found@50)": 0.6773746583621753,
+      "n": 15
+    },
+    "classifier": {
+      "accuracy": 0.5333333333333333,
+      "n": 15
+    }
+  }
+}
