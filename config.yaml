@@ -42,7 +42,7 @@ index:
     bm25: { k1: 1.2, b: 0.75 }
     field_B: { title: 0.2, description: 0.6, post_content: 0.6, content: 0.75}
   dense:
-    enabled: false
+    enabled: true
     normalize: true
     engine: faiss
     dir_mini: ./artifacts/index/faiss_mini
@@ -68,7 +68,7 @@ retrieve:
     top_n: 120
 
 predict:
-  method: "together_zero_shot"   # "keyword_vote" | "uniform" |"together_zero_shot" | "blend_zs_keyword"
+  method: "keyword_vote"   # "keyword_vote" | "uniform" |"together_zero_shot" | "blend_zs_keyword"
   zero_shot_provider: "together"   
   together:
     model: "mistralai/Mistral-7B-Instruct-v0.1"
@@ -198,7 +198,7 @@ run:
   intrinsic:
     eval_reranker: true
     candidate_k: 200
-    out_dir: .artifacts/reports/intrinsic/bm25_rerank_togetherzs
+    out_dir: .artifacts/reports/intrinsic/E2_dense_fuse_rerank_keywordvote
     use_probe_supports: true
     bm25_support_k: 50
   extrinsic:
