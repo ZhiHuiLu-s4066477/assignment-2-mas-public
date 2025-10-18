@@ -255,3 +255,7 @@ artifacts/logs/*
 # macOS system files
 .DS_Store
 **/.DS_Store
+
+# macOS system files
+.DS_Store
+**/.DS_Store
