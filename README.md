@@ -84,7 +84,7 @@ Creates the submission CSV at:
 │
 └── artifacts/
     ├── index/                         # Built Whoosh + FAISS indexes
-    ├── submission_js.csv              # Output submission file
+    ├── final_kaggle_submission         # Output submission file (CSV)
     └── reports/                       # Intrinsic evaluation results (JSON + TXT)
 ```
 NOTE: 
@@ -182,7 +182,7 @@ implementing intrinsic evaluation, reranking, and zero-shot prediction using **W
 
 ## Decalaration of Generative AI Use
 I declare that I used generative AI (ChatGPT) in this assignment for concept explanation, 
-code debugging, and method suggestions (e.g., keyword vote and blend methods). 
+code debugging, and method suggestions (e.g., keyword vote method and intrinsic evaluation method). 
 I also used it to help draft and refine the README document, docstrings, and report phrasing 
 and formatting in Overleaf.
 All coding, experiments, and system design are entirely my own work.
