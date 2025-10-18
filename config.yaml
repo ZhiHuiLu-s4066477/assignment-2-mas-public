@@ -68,7 +68,7 @@ retrieve:
     top_n: 120
 
 predict:
-  method: "keyword_vote"   # "keyword_vote" | "uniform" |"together_zero_shot" | "blend_zs_keyword"
+  method: "together_zero_shot"   # "keyword_vote" | "uniform" |"together_zero_shot" | "blend_zs_keyword"
   zero_shot_provider: "together"   
   together:
     model: "mistralai/Mistral-7B-Instruct-v0.1"
@@ -198,7 +198,7 @@ run:
   intrinsic:
     eval_reranker: true
     candidate_k: 200
-    out_dir: .artifacts/reports/intrinsic/E2_dense_fuse_rerank_keywordvote
+    out_dir: .artifacts/reports/intrinsic/E2_dense_fuse_rerank_togetherzs
     use_probe_supports: true
     bm25_support_k: 50
   extrinsic:
