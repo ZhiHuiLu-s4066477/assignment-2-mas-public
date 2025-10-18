@@ -47,6 +47,10 @@ try:
     import faiss
 except Exception:
     faiss = None
+try:
+    from transformers import pipeline
+except Exception:
+    pipeline = None
 
 
 # --- Utils --------------------------------------------------------------------
@@ -148,7 +152,6 @@ def build_supports(
       corpus_ids (set[str] | None): Keep only IDs found in this set.
     Returns: list[str]: Exactly `target_k` unique IDs.
     """
-
     corpus_ids = corpus_ids or set()
     pad_sources = pad_sources or []
 
@@ -242,14 +245,10 @@ def _iter_jsonl(path):
 def get_doc_text_by_id(documents_path, doc_id):
     """Get a representative text field for a document by ID.
 
-    Priority: "text" > "content" > "post_content" > "body" > "description" > "title"
-
     Inputs: documents_path (str): Path to the documents file; doc_id (str): Document ID to look up.
 
     Returns: str: Clean text if found, otherwise an empty string.
     """
-    # documents.jsonl contains {"id": "...", "text": "..."}
-    # tolerate variations: "content", "post_content", "body", "description"
     for obj in _iter_jsonl(documents_path):
         if str(obj.get("id")) == str(doc_id):
             for k in ("text","content","post_content","body","description","title"):
@@ -326,11 +325,14 @@ def maybe_expand_query(qnorm: str, options, cfg) -> str:
     """
     qcfg = (cfg.get("retrieve", {}) or {}).get("query", {}) or {}
     expand = bool(qcfg.get("expand_with_options", False))
-
+    only_for = set(map(str, (qcfg.get("expand_only_for_methods", []) or [])))
+    method = str(((cfg.get("predict", {}) or {}).get("method")) or "")
+    if only_for and method not in only_for:
+        expand = False
     if expand and options:
         qnorm = qnorm + " " + " ".join(map(str, options))
-
     return qnorm
+
 
 # --- Sparse retrieval (Whoosh BM25) ------------------------------------------
 cfg_bm25_k1 = 1.2
@@ -361,7 +363,7 @@ def retrieve_ids(ix, qtext, topk, k1, b, keep_top_pct=100, precise_min=120):
     global cfg_bm25_k1, cfg_bm25_b
     cfg_bm25_k1, cfg_bm25_b = float(k1), float(b)
 
-    fields = ["title", "description", "post_content", "content", "body"]
+    fields = ["title", "description", "post_content", "content"]
     parser = MultifieldParser(fields, schema=ix.schema, group=OrGroup)
 
     q = parser.parse(qtext) if qtext else Every()
@@ -388,7 +390,6 @@ def _load_embeddings_npz(emb_path):
     
     Returns: tuple[np.ndarray, np.ndarray]: (ids, embeddings)
     """
-    
     arr = np.load(emb_path, allow_pickle=True)
     ids_list, vecs_list = [], []
     if "id_to_embedding" in arr:
@@ -429,10 +430,10 @@ def load_dense_artifacts(cfg):
     if not dcfg.get("enabled", False):
         return None
 
-    # pick embeddings path for current mode ("mini" or "full")
+    # pick embeddings path for current mode ("mini", "full" or "final_submission")
     mode = cfg.get("mode", "mini")
-    if mode == "full":
-        emb_path = (cfg.get("data", {}).get("full", {}) or {}).get("embeddings_npz")
+    if mode in ("full", "final_submission"):
+        emb_path = (cfg.get("data", {}).get(mode, {}) or {}).get("embeddings_npz")
     else:
         emb_path = (cfg.get("data", {}).get("mini", {}) or {}).get("embeddings_npz")
 
@@ -627,7 +628,7 @@ def apply_reranker(qtext, candidate_ids, cfg, docs_path, max_chars=700):
             url = "https://api.together.xyz/v1/rerank"
             key = os.environ.get("TOGETHER_API_KEY", "").strip()
             if not key:
-                # No key -> skip 
+                # No key -> skip
                 return list(candidate_ids)
             headers = {
                 "Authorization": f"Bearer {key}",
@@ -752,7 +753,6 @@ def get_patterns_for_options(options, cfg):
     return pats
 
 def _score_text_against_options(text, opt_patterns):
-    
     scores = {opt: 0.0 for opt in opt_patterns}
     if not text:
         return scores
@@ -837,32 +837,16 @@ def keyword_vote_distribution(
 
 
 # --- Together API helpers -----------------------------------------------------
-_SESSION = requests.Session()
 
 def _together_chat(model, messages, temperature=0.0, max_tokens=64, timeout=45):
     """Call the Together Chat Completion API and return the text reply."""
     key = os.environ.get("TOGETHER_API_KEY")
     if not key:
         raise RuntimeError("TOGETHER_API_KEY not set")
-
     headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
-    payload = {
-        "model": model,
-        "messages": messages,
-        "temperature": float(temperature),
-        "max_tokens": int(max_tokens),
-    }
-
-    out = _retry_post(
-        "https://api.together.xyz/v1/chat/completions",
-        headers,
-        payload,
-        timeout=timeout,
-        retries=3,
-        backoff=1.8,
-    )
+    payload = {"model": model, "messages": messages, "temperature": float(temperature), "max_tokens": int(max_tokens)}
+    out = _retry_post("https://api.together.xyz/v1/chat/completions", headers, payload, timeout=timeout, retries=3, backoff=1.8)
     return (out.get("choices") or [{}])[0].get("message", {}).get("content", "")
-
 
 def together_zero_shot_distribution(options, supports, docs_path, top_docs=10, model=None):
     """Estimate option probabilities using Together’s zero-shot classification.
@@ -879,47 +863,45 @@ def together_zero_shot_distribution(options, supports, docs_path, top_docs=10, m
     """
     if model is None:
         model = "meta-llama/Meta-Llama-3-8B-Instruct-Lite"
-
     id2txt = _fetch_snippets_batch(docs_path, supports[:top_docs], max_chars=400)
     votes = {opt: 0.0 for opt in options}
 
-    sys_prompt = "Given a snippet and options, return JSON with each option’s probability (0–1) summing to 1."
+    sys_prompt = (
+        "You are a careful classifier. Given a document snippet and a fixed list of options, "
+        "return a JSON object mapping each option to a probability in [0,1] that sums to 1. "
+        "Use only the evidence in the snippet. Output only JSON."
+    )
 
     for rank, did in enumerate(supports[:top_docs]):
         txt = id2txt.get(str(did), "")
         if len(txt) < 200:
             continue
-
-        weight = 1.0 / (rank + 1)
+        w = 1.0 / (rank + 1)
         user_prompt = {
             "role": "user",
             "content": (
                 f"Options: {options}\n"
                 f"Snippet:\n{txt}\n"
                 "Respond with a JSON mapping options to probabilities."
-            ),
-        }
-
-        try:
-            out = _together_chat(
-                model,
-                [{"role": "system", "content": sys_prompt}, user_prompt],
-                max_tokens=96,
-                temperature=0.0,
             )
+        }
+        try:
+            out = _together_chat(model, [{"role": "system", "content": sys_prompt}, user_prompt],
+                                 max_tokens=96, temperature=0.0)
             dist = _safe_json(out) or {}
         except Exception as e:
             print(f"[Together] zero-shot error: {e}")
             dist = {}
-
         for opt in options:
             p = float(dist.get(opt, 0.0))
             if p >= 0.0:
-                votes[opt] += weight * p
+                votes[opt] += w * p
 
     Z = sum(votes.values()) or 1.0
     return {k: votes[k] / Z for k in options}
 
+# --- Together rerank ----------------------------------------------------------
+_SESSION = requests.Session()
 
 def together_rerank(query_text, doc_ids, docs_path, topk=120, model=None):
     """Rerank candidate documents for a query using Together’s rerank API.
@@ -934,15 +916,21 @@ def together_rerank(query_text, doc_ids, docs_path, topk=120, model=None):
     Returns:
         list[str]: Reranked list of document IDs (others follow unchanged).
     """
+    
     model = model or "mixedbread-ai/Mxbai-Rerank-Large-V2"
     key = os.environ.get("TOGETHER_API_KEY")
+
+    # early exits consistent with original intent
     if not key or not doc_ids:
         return doc_ids
 
+    # ---- slice early to avoid unnecessary I/O) ----
     use_ids = doc_ids[:min(topk, len(doc_ids))]
     wanted = set(map(str, use_ids))
 
+    # ---- batch fetch snippets in one pass over the JSONL) ----
     def _first_nonempty_text(obj):
+        # tolerate different corpora field names
         for k in ("text", "content", "post_content", "body", "description", "title"):
             v = obj.get(k)
             if v:
@@ -961,75 +949,110 @@ def together_rerank(query_text, doc_ids, docs_path, topk=120, model=None):
                 if oid in wanted and oid not in id2txt:
                     txt = _first_nonempty_text(obj)
                     if txt:
-                        id2txt[oid] = txt[:400]
+                        id2txt[oid] = txt[:400]  # keep payload small; good for rerank quality/speed
                         if len(id2txt) == len(wanted):
                             break
     except FileNotFoundError:
+        # if docs file missing, just skip rerank
         return doc_ids
 
-    pairs = [(d, (id2txt.get(str(d), "") or "").strip()) for d in use_ids]
-    pairs = [(d, t) for d, t in pairs if t]
+    # preserve order; drop empties
+    pairs = []
+    for d in use_ids:
+        t = (id2txt.get(str(d), "") or "").strip()
+        if t:
+            pairs.append((d, t))
+
+    # not enough text to justify rerank
     if len(pairs) < 2:
         return doc_ids
 
     doc_ids_clean = [d for d, _ in pairs]
-    docs_payload = [t for _, t in pairs]
+    docs_payload  = [t for _, t in pairs]
     q = (query_text or "").strip()[:512]
 
+    # ---- call Together rerank ----
     headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
     payload = {"model": model, "query": q, "documents": docs_payload}
 
     try:
-        r = _SESSION.post("https://api.together.xyz/v1/rerank", headers=headers, json=payload, timeout=20)
+        # prefer a shorter timeout to avoid hanging
+        r = _SESSION.post("https://api.together.xyz/v1/rerank",
+                  headers=headers, json=payload, timeout=20)
         r.raise_for_status()
         data = r.json()
+
+        # Accept several possible shapes:
+        # 1) {"data": [{"index": int, ...}, ...]}
+        # 2) {"results": [{"index": int, ...}, ...]}
+        # 3) {"rerankings": [{"index": int, ...}, ...]}
         candidates = data.get("data") or data.get("results") or data.get("rerankings") or []
 
+        # Fallback: if only scores exist, sort by score desc while keeping index
         order = []
         if candidates and isinstance(candidates, list):
+            # normalize to (index, score) tuples when possible
             normalized = []
             for it in candidates:
                 if isinstance(it, dict):
                     idx = it.get("index")
-                    sc = it.get("relevance_score") or it.get("score")
+                    sc  = it.get("relevance_score") or it.get("score")
                     if isinstance(idx, int):
                         normalized.append((idx, sc))
             if normalized:
+                # sort by score desc if scores present, otherwise by given order
                 if any(sc is not None for _, sc in normalized):
                     normalized.sort(key=lambda x: (float("-inf") if x[1] is None else x[1]), reverse=True)
-                order = [doc_ids_clean[idx] for idx, _ in normalized if 0 <= idx < len(doc_ids_clean)]
+                else:
+                    # keep API order
+                    pass
+                for idx, _ in normalized:
+                    if 0 <= idx < len(doc_ids_clean):
+                        order.append(doc_ids_clean[idx])
 
+        # If API didn't return indices (unlikely), keep original slice order.
         if not order:
             order = doc_ids_clean
+
+        # Map back into the *original* list:
+        # We return the reranked subset first, followed by untouched remainder
         seen = set(order)
         tail = [d for d in doc_ids if d not in seen]
         return order + tail
 
     except Exception:
+        # On any failure, keep original ordering to be safe
         return doc_ids
 
 
+# no-op: allow any model id from config
+def _ensure_allowed_model(model_name: str):
+    return
+
+
+# --- Router -------------------------------------------------------------------
 def zero_shot_distribution_router(options, supports, docs_path, top_docs, cfg):
-    """Router for zero-shot prediction — uses Together API only.
+    """Zero-shot distribution using Together; uniform fallback on error."""
+    # Uniform fallback prepared up front
+    n = max(1, len(options))
+    uniform = {opt: 1.0 / n for opt in options}
 
-    Args:
-        options (list[str]): Answer options.
-        supports (list[str]): Support document IDs.
-        docs_path (str): Path to documents.
-        top_docs (int): Number of top supports to consider.
-        cfg (dict): Pipeline configuration.
+    # Read Together config (model override optional)
+    tcfg  = (cfg.get("predict", {}).get("together", {}) or {})
+    model = tcfg.get("model", "meta-llama/Meta-Llama-3-8B-Instruct-Lite")
 
-    Returns:
-        dict[str, float]: Option probabilities (sum to 1.0).
-    """
+    # Guard: if no API key, don't even try the call
+    if not os.environ.get("TOGETHER_API_KEY"):
+        print("[ZS] TOGETHER_API_KEY not set. Returning uniform.")
+        return uniform
+
     try:
-        tcfg = (cfg.get("predict", {}).get("together", {}) or {})
-        model = tcfg.get("model", "meta-llama/Meta-Llama-3-8B-Instruct-Lite")
-        return together_zero_shot_distribution(options, supports, docs_path, top_docs=top_docs, model=model)
+        return together_zero_shot_distribution(
+            options, supports, docs_path, top_docs=top_docs, model=model
+        )
     except Exception as e:
-        print(f"[ZS] Together failed: {e}. Returning uniform distribution.")
-        n = max(1, len(options))
-        return {opt: 1.0 / n for opt in options}
+        print(f"[ZS] Together failed: {e}. Returning uniform.")
+        return uniform
 
 
 # --- Main run (extrinsic) -----------------------------------------------------
@@ -1042,7 +1065,7 @@ def run(cfg):
         raise ValueError("[Config] documents_path missing for mode={}".format(mode))
 
     # Ensure we know which IDs exist in corpus (for supports validation/padding)
-    CORPUS_IDS = load_corpus_ids(docs_path)  
+    CORPUS_IDS = load_corpus_ids(docs_path)  # <- helper from earlier
 
     # Rerank config
     rr_cfg   = (cfg.get("retrieve", {}) or {}).get("rerank", {}) or {}
@@ -1065,8 +1088,9 @@ def run(cfg):
     dense = load_dense_artifacts(cfg)  # <- our dense loader returns {ids, vecs, faiss, emb_map, ...}
 
     # Load questions
-    qpath = (cfg["data"]["mini"]["questions_path"] if mode == "mini"
-             else cfg["data"]["full"]["questions_path"])
+    qpath = data_mode.get("questions_path")
+    if not qpath:
+        raise ValueError(f"[Config] questions_path missing for mode={mode}")
     questions = load_questions(qpath)
 
     # Config knobs for retrieval
@@ -1096,7 +1120,7 @@ def run(cfg):
         query_text = q["question"]
         options    = q["options"]
 
-        # 1) BM25 (with optional option-expansion controlled by cfg)
+        # BM25 (with optional option-expansion controlled by cfg)
         qnorm = normalize_query(query_text, ascii_only=False)
         qnorm = maybe_expand_query(qnorm, options, cfg)
 
@@ -1109,7 +1133,7 @@ def run(cfg):
         print(f"[Timer] BM25 took {time.time()-t0:.3f}s; hits={len(bm25_ids)}")
         bm25_hits_list.append(len(bm25_ids))
 
-        # 2) Dense + RRF fusion
+        # Dense + RRF fusion
         ids = bm25_ids  # default
         dense_ids = []
         if dense is not None:
@@ -1129,7 +1153,7 @@ def run(cfg):
         else:
             ids = bm25_ids
 
-        # 2.5) Rerank the *fused* head 
+        # Rerank the *fused* head
         t1 = time.time()
         if rr_cfg.get("enabled", False) and ids:
             head_n = min(rr_top_n, len(ids))
@@ -1151,7 +1175,7 @@ def run(cfg):
         # Freeze the list used for prediction (keep fused + reranked for JS)
         ids_pred = ids[:]
 
-        # 3) Build exactly target_k supports
+        # Build exactly target_k supports (prefer BM25 for MAP)
         if pad_from == "bm25":
             pad_sources = [bm25_ids, dense_ids]
             primary_for_supports = bm25_ids
@@ -1162,7 +1186,7 @@ def run(cfg):
         
         else:  # "fusion" or anything else
             pad_sources = [bm25_ids, dense_ids]
-            primary_for_supports = bm25_ids  
+            primary_for_supports = bm25_ids  # <- prefer BM25 for MAP
         
         supports_ids = build_supports(primary_ids=primary_for_supports,
                                       target_k=target_k,
@@ -1170,7 +1194,7 @@ def run(cfg):
                                       corpus_ids=CORPUS_IDS
                                       )
 
-        # 4) Distribution: compute using ids_pred (fused + reranked)
+        # Distribution: compute using ids_pred (fused + reranked) to keep JS
         pcfg        = (cfg.get("predict", {}) or {})
         alpha       = float(pcfg.get("smoothing_alpha", 0.0))
         temperature = float(pcfg.get("temperature", 0.85))
@@ -1187,18 +1211,19 @@ def run(cfg):
                 top_docs=top_docs_for_vote, alpha=alpha, temperature=temperature, cfg=cfg
                 )
 
+
         elif method == "together_zero_shot":
             dist = zero_shot_distribution_router(
                 options, ids_pred, docs_path, top_docs_for_vote, cfg=cfg
                 )
 
         elif method == "blend_zs_keyword":
-            # 1) keyword-vote
+            # 1.keyword-vote
             kv = keyword_vote_distribution(query_text, options, ids_pred, docs_path,
                                 top_docs=top_docs_for_vote, alpha=alpha, temperature=temperature, cfg=cfg
                                 )
 
-            # 2) zero-shot via router
+            # 2.zero-shot via router
             try:
                 zs = zero_shot_distribution_router(options, ids_pred, docs_path, 
                                                    top_docs_for_vote, cfg)
@@ -1206,7 +1231,7 @@ def run(cfg):
                 print(f"[ZS] blend route failed: {e}")
                 zs = {opt: 1.0 / max(1, len(options)) for opt in options}
 
-            # 3) blend
+            # blend
             beta = float(pcfg.get("blend_beta", 0.6))
             if beta < 0.0: beta = 0.0
             if beta > 1.0: beta = 1.0
@@ -1216,7 +1241,7 @@ def run(cfg):
                 p_kv = float(kv.get(opt, 0.0))
                 dist[opt] = beta * p_zs + (1.0 - beta) * p_kv
 
-            # 4) renormalise (and uniform fallback if degenerate)
+            # renormalise (and uniform fallback if degenerate)
             Z = sum(dist.values())
             if Z <= 0.0:
                 u = 1.0 / max(1, len(options))
@@ -1224,11 +1249,13 @@ def run(cfg):
             else:
                 dist = {k: v / Z for k, v in dist.items()}
 
+
         else:
             print(f"[Warn] Unknown predict.method='{method}', falling back to uniform.")
             # Fallback to uniform
             n = max(1, len(options))
             dist = {opt: 1.0 / n for opt in options}
+
 
         # ensure valid probs
         Zsum = sum(dist.values())
@@ -1254,7 +1281,7 @@ def run(cfg):
             ),
         })
 
-    # 5) Write CSV 
+    # Write CSV
     out_csv = cfg["run"]["extrinsic"]["output_csv"]
     os.makedirs(os.path.dirname(out_csv), exist_ok=True)
     with open(out_csv, "w", newline="", encoding="utf-8") as f:
@@ -1267,6 +1294,11 @@ def run(cfg):
 # --- CLI ----------------------------------------------------------------------
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Run the MAS retrieval and prediction pipeline.")
+    parser.add_argument(
+        "--mode",
+        choices=["mini", "full", "final_submission"],
+        help="Override mode in config.yaml (mini|full|final_submission)",
+    )
     parser.add_argument(
         "--config",
         type=str,
@@ -1283,12 +1315,14 @@ if __name__ == "__main__":
 
     # Load configuration
     with open(args.config, "r", encoding="utf-8") as f:
-        cfg = yaml.safe_load(f)
+        cfg = yaml.safe_load(f) or {}
+
+    # Apply CLI mode override (if provided)
+    if args.mode:
+        cfg["mode"] = args.mode
 
     # Apply API key from CLI if provided
     if args.api_key:
         os.environ["TOGETHER_API_KEY"] = args.api_key
 
-    # Run main pipeline
     run(cfg)
-

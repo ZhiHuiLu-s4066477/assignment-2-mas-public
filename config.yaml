@@ -1,5 +1,5 @@
 seed: 42
-mode: full  # mini | full
+mode: mini  # mini | full | final_submission
 
 data:
   mini:
@@ -13,6 +13,10 @@ data:
   probes:
     ranker_path: ./data/probes/ranker_15.jsonl
     classifier_path: ./data/probes/classifier_15.jsonl
+  final_submission: 
+      documents_path: ./data/documents.jsonl
+      questions_path: ./data/dev/test.json
+      embeddings_npz: ./data/id_to_embedding.npz
 
 # used by probes generation
 probes_gen:
@@ -58,14 +62,14 @@ retrieve:
   tie_break: "doc_id"
   supports: { target_k: 100, pad_from: "bm25" }
   rerank:
-    enabled: true      
+    enabled: true     
     provider: "together"
     model: "mixedbread-ai/Mxbai-Rerank-Large-V2"
     top_n: 120
 
 predict:
-  method: "together_zero_shot"   # "keyword_vote" | "uniform" | "hf_zero_shot" | "together_zero_shot" | "blend_zs_keyword"
-  zero_shot_provider: "together"   # "hf" or "together"
+  method: "together_zero_shot"   # "keyword_vote" | "uniform" |"together_zero_shot" | "blend_zs_keyword"
+  zero_shot_provider: "together"   
   together:
     model: "mistralai/Mistral-7B-Instruct-v0.1"
     hf_model: "facebook/bart-large-mnli"
@@ -198,7 +202,7 @@ run:
     use_probe_supports: true
     bm25_support_k: 50
   extrinsic:
-    output_csv: ./reports/extrinsic/E1_bm25_dense_rerank_zs_1710/submission.csv
+    output_csv: ./test/test_mini_mode_3/submission.csv
     ascii_only: true
 
 logging: { level: INFO, dir: ./artifacts/logs }
